@@ -1164,7 +1164,7 @@ def cmd_opus(message: object) -> None:
         print(f"[CMD_OPUS] denied", flush=True)
         return
     uid = message.from_user.id
-    name = "claude-opus-4-7"
+    name = "claude-opus-4-8"
     key = (uid, message.chat.id)
     user_model[key] = name
     _stop_backend(key)
