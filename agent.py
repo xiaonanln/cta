@@ -111,6 +111,8 @@ WEB_PORT = 17488
 DEFAULT_CWD = os.getcwd()
 PATH_PREFIX = ""
 CLAUDE_BIN = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+CODEX_BIN = shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
+CODEX_MODEL = "gpt-5.5-codex"
 AGENTS_PATH = os.path.join(CTA_HOME, "agents.json")
 MEMORY_DIR = os.path.join(CTA_HOME, "memory")
 CRONS_DIR = os.path.join(CTA_HOME, "crons")
@@ -127,6 +129,7 @@ user_cwd: dict[tuple[int, int], str] = {}  # (uid, chat_id) → working director
 user_model: dict[tuple[int, int], str] = {}  # (uid, chat_id) → model override
 user_timeout: dict[tuple[int, int], int] = {}  # (uid, chat_id) → timeout override (seconds)
 user_backend_mode: dict[tuple[int, int], str] = {}  # (uid, chat_id) → "print" (default) / "stream" / "pty"
+user_engine: dict[tuple[int, int], str] = {}  # (uid, chat_id) → "claude" (default) / "codex"
 _backends: dict[tuple[int, int], "backends.ClaudeBackend"] = {}  # (uid, chat_id) → live backend
 user_queues: dict[tuple[int, int], queue.Queue] = {}
 user_queues_lock = threading.Lock()
@@ -182,6 +185,7 @@ def _load_whisper() -> object:
 def init(config: dict[str, object]) -> None:
     global BOT_TOKEN, ALLOWED_USERS, TIMEOUT, MODEL, WEB_PORT, DEFAULT_CWD, GLOBAL_PREAMBLE, WHISPER_MODEL
     global MAX_CONCURRENT_CLAUDE, _claude_semaphore, CLAUDE_BIN, PATH_PREFIX
+    global CODEX_BIN, CODEX_MODEL
     BOT_TOKEN = config["telegram_bot_token"]
     ALLOWED_USERS = set(config["allowed_users"])
     TIMEOUT = config["claude_timeout"]
@@ -195,6 +199,8 @@ def init(config: dict[str, object]) -> None:
     # Re-resolve CLAUDE_BIN AFTER applying path_prefix so an install discoverable
     # only via the new prefix is actually used by the print backend.
     CLAUDE_BIN = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+    CODEX_BIN = config.get("codex_bin") or shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
+    CODEX_MODEL = config.get("codex_model", "gpt-5.5-codex")
     if config.get("default_cwd"):
         DEFAULT_CWD = os.path.expanduser(config["default_cwd"])
     GLOBAL_PREAMBLE = _read_global_preamble()
@@ -223,6 +229,8 @@ def _load_entry(key: tuple[int, int], entry: object) -> None:
         user_backend_mode.setdefault(key, entry["backend_mode"])
     elif entry.get("pty_mode"):  # legacy
         user_backend_mode.setdefault(key, "pty")
+    if entry.get("engine") == "codex":
+        user_engine.setdefault(key, "codex")
 
 
 def load_sessions() -> None:
@@ -266,7 +274,8 @@ def save_sessions() -> None:
     bak = AGENTS_PATH + ".bak"
     try:
         all_keys = (set(user_sessions) | set(user_cwd) | set(user_model)
-                    | set(last_active) | set(chat_labels) | set(user_backend_mode))
+                    | set(last_active) | set(chat_labels) | set(user_backend_mode)
+                    | set(user_engine))
         data = {}
         for key in all_keys:
             uid, chat_id = key
@@ -284,6 +293,9 @@ def save_sessions() -> None:
             mode = user_backend_mode.get(key, "print")
             if mode != "print":
                 entry["backend_mode"] = mode
+            engine = user_engine.get(key, "claude")
+            if engine != "claude":
+                entry["engine"] = engine
             data[f"{uid}:{chat_id}"] = entry
         # Rotate backup before replacing the live file.
         if os.path.exists(AGENTS_PATH):
@@ -304,7 +316,7 @@ def _purge_chat(uid: int, chat_id: int) -> None:
     key = (uid, chat_id)
     _stop_backend(key)
     for d in (user_sessions, user_cwd, user_model, user_timeout, user_backend_mode,
-              msg_counts, last_reply, last_active, chat_labels, chat_history):
+              user_engine, msg_counts, last_reply, last_active, chat_labels, chat_history):
         d.pop(key, None)
     with _chat_sse_lock:
         _chat_sse.pop(key, None)
@@ -617,6 +629,103 @@ def call_claude(prompt: str, cwd: str | None = None, session_id: str | None = No
         sem.release()
 
 
+def _parse_codex_stream(stdout: str) -> tuple[str, str]:
+    """Parse `codex exec --json` JSONL output. Returns (agent text, thread_id).
+
+    Event shapes used:
+      {"type":"thread.started","thread_id":"<uuid>"}
+      {"type":"item.completed","item":{"type":"agent_message","text":"…"}}
+      {"type":"turn.completed","usage":{"input_tokens":…,"output_tokens":…}}
+    """
+    thread_id = ""
+    messages: list[str] = []
+    usage: dict[str, object] = {}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            evt = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        etype = evt.get("type")
+        if etype == "thread.started":
+            thread_id = evt.get("thread_id", "") or thread_id
+        elif etype == "item.completed":
+            item = evt.get("item") or {}
+            if item.get("type") == "agent_message" and item.get("text"):
+                messages.append(item["text"])
+        elif etype == "turn.completed":
+            usage = evt.get("usage") or {}
+    text = "\n\n".join(messages).strip()
+    if text and usage:
+        text = _append_usage_footer(text, {"usage": usage})
+    return text, thread_id
+
+
+def call_codex(prompt: str, cwd: str | None = None, session_id: str | None = None, model: str | None = None,
+               timeout: int | None = None,
+               uid: int | None = None, chat_id: int | None = None) -> tuple[str, str]:
+    """Call the Codex CLI (`codex exec`). Returns (text, thread_id).
+
+    The prompt is fed on stdin. With a session_id, resumes that Codex thread;
+    otherwise starts a fresh one. Full tool access via
+    --dangerously-bypass-approvals-and-sandbox (mirrors the Claude backend's
+    --dangerously-skip-permissions). Shares the same concurrency gate as
+    call_claude so per-host limits apply across both engines.
+    """
+    cwd = cwd or DEFAULT_CWD
+    base_flags = ["--json", "--dangerously-bypass-approvals-and-sandbox",
+                  "--skip-git-repo-check"]
+    if model:
+        base_flags += ["-m", model]
+    if session_id:
+        # `-` makes Codex read the resume prompt from stdin.
+        cmd = [CODEX_BIN, "exec", "resume", *base_flags, session_id, "-"]
+    else:
+        cmd = [CODEX_BIN, "exec", *base_flags]
+    env = os.environ.copy()
+    if uid is not None:
+        env["CTA_UID"] = str(uid)
+    if chat_id is not None:
+        env["CTA_CHAT_ID"] = str(chat_id)
+    key = (uid, chat_id) if uid is not None and chat_id is not None else None
+    label = chat_labels.get(key, f"{uid}:{chat_id}") if key else "—"
+    sem = _claude_semaphore
+    if MAX_CONCURRENT_CLAUDE > 1 or sem._value < 1:  # type: ignore[attr-defined]
+        tui_log(f"[dim]→ acquiring slot for {escape(label)} ({MAX_CONCURRENT_CLAUDE} max)[/]")
+    sem.acquire()
+    try:
+        if key and key in _cancelled_keys:
+            return "(cancelled)", ""
+        tui_log(f"[magenta]→ codex[/] {escape(label)} model={escape(model or CODEX_MODEL)} chars={len(prompt)} session={'resume' if session_id else 'new'}")
+        print(f"[POPEN] uid={uid} chat={chat_id} cmd={cmd[0]} codex session={'resume' if session_id else 'new'}", flush=True)
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.PIPE, text=True, cwd=cwd, env=env, start_new_session=True)
+        except FileNotFoundError:
+            return "(codex CLI not found — install it or set codex_bin in config.json)", ""
+        print(f"[POPEN_OK] uid={uid} chat={chat_id} pid={proc.pid}", flush=True)
+        if key:
+            _current_procs[key] = proc
+        try:
+            try:
+                stdout, stderr = proc.communicate(input=prompt, timeout=timeout or TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                tui_log(f"[yellow]⏱ codex timeout[/] {escape(label)}")
+                return "(Codex timed out)", ""
+        finally:
+            if key:
+                _current_procs.pop(key, None)
+        text, sid = _parse_codex_stream(stdout)
+        if not text:
+            return f"[Error] {stderr.strip()}" if stderr.strip() else "(empty response)", sid
+        return text, sid
+    finally:
+        sem.release()
+
+
 # ── Backend dispatch ──────────────────────────────────────────────────────────
 
 _MODE_TO_CLS = {
@@ -628,8 +737,11 @@ _MODE_TO_CLS = {
 
 def _get_backend(key: tuple[int, int]) -> "backends.ClaudeBackend":
     """Return the live backend for this chat, swapping mode if toggled."""
-    mode = user_backend_mode.get(key, "print")
-    desired_cls = getattr(backends, _MODE_TO_CLS.get(mode, "PrintBackend"))
+    if user_engine.get(key) == "codex":
+        desired_cls = backends.CodexBackend
+    else:
+        mode = user_backend_mode.get(key, "print")
+        desired_cls = getattr(backends, _MODE_TO_CLS.get(mode, "PrintBackend"))
     b = _backends.get(key)
     if b is not None and isinstance(b, desired_cls):
         return b
@@ -1066,9 +1178,11 @@ def cmd_help(message: object) -> None:
         "/model `<name>` — switch Claude model (clears session)\n"
         "/opus — switch to latest Opus model (clears session)\n"
         "/sonnet — switch to latest Sonnet model (clears session)\n"
+        "/codex — use the Codex CLI for this chat (resets session)\n"
+        "/claude — use Claude for this chat (resets session)\n"
         "/timeout `<seconds>` — set per-chat Claude timeout (or `reset`)\n"
         "/backend `print|stream|pty|status` — switch backend (default: print)\n"
-        "/status — show model, cwd, timeout, and session info"
+        "/status — show engine, model, cwd, timeout, and session info"
     ), parse_mode="Markdown")
 
 
@@ -1148,8 +1262,10 @@ def cmd_model(message: object) -> None:
     if not _allowed(message): return
     uid = message.from_user.id
     name = message.text.replace("/model", "", 1).strip()
+    key = (uid, message.chat.id)
+    default_model = CODEX_MODEL if user_engine.get(key) == "codex" else MODEL
     if not name:
-        bot.reply_to(message, f"🤖 Model: `{user_model.get((uid, message.chat.id), MODEL)}`", parse_mode="Markdown")
+        bot.reply_to(message, f"🤖 Model: `{user_model.get(key, default_model)}`", parse_mode="Markdown")
         return
     key = (uid, message.chat.id)
     user_model[key] = name
@@ -1166,6 +1282,7 @@ def cmd_opus(message: object) -> None:
     uid = message.from_user.id
     name = "claude-opus-4-7"
     key = (uid, message.chat.id)
+    _ensure_claude_engine(key)
     user_model[key] = name
     _stop_backend(key)
     save_sessions()
@@ -1184,6 +1301,7 @@ def cmd_sonnet(message: object) -> None:
     uid = message.from_user.id
     name = "claude-sonnet-4-6"
     key = (uid, message.chat.id)
+    _ensure_claude_engine(key)
     user_model[key] = name
     _stop_backend(key)
     save_sessions()
@@ -1192,6 +1310,47 @@ def cmd_sonnet(message: object) -> None:
         print(f"[CMD_SONNET] reply_to OK", flush=True)
     except Exception as e:
         print(f"[CMD_SONNET] reply_to FAILED: {e!r}", flush=True)
+
+
+def _set_engine(key: tuple[int, int], engine: str) -> None:
+    """Switch this chat's engine, resetting session + model override.
+
+    Claude and Codex use separate session id namespaces and model names, so a
+    switch starts a fresh conversation with the new engine's default model.
+    """
+    if engine == "claude":
+        user_engine.pop(key, None)
+    else:
+        user_engine[key] = engine
+    user_sessions.pop(key, None)
+    user_model.pop(key, None)
+    _stop_backend(key)
+    save_sessions()
+
+
+def _ensure_claude_engine(key: tuple[int, int]) -> None:
+    """If this chat is on Codex, revert it to Claude (clearing the Codex session).
+
+    Used by Claude-specific model commands (/opus, /sonnet) so they imply the
+    Claude engine; a no-op when already on Claude (keeps the existing session).
+    """
+    if user_engine.get(key) == "codex":
+        user_engine.pop(key, None)
+        user_sessions.pop(key, None)
+
+
+def cmd_codex(message: object) -> None:
+    if not _allowed(message): return
+    key = (message.from_user.id, message.chat.id)
+    _set_engine(key, "codex")
+    bot.reply_to(message, f"🔧 Engine → Codex (`{CODEX_MODEL}`, session reset)", parse_mode="Markdown")
+
+
+def cmd_claude(message: object) -> None:
+    if not _allowed(message): return
+    key = (message.from_user.id, message.chat.id)
+    _set_engine(key, "claude")
+    bot.reply_to(message, f"🔧 Engine → Claude (`{MODEL}`, session reset)", parse_mode="Markdown")
 
 
 _MODE_LABELS = {
@@ -1251,9 +1410,12 @@ def cmd_status(message: object) -> None:
     if not _allowed(message): return
     uid = message.from_user.id
     key = (uid, message.chat.id)
+    engine = user_engine.get(key, "claude")
+    default_model = CODEX_MODEL if engine == "codex" else MODEL
     bot.reply_to(
         message,
-        f"🤖 Model: `{user_model.get(key, MODEL)}`\n"
+        f"🔧 Engine: `{engine}`\n"
+        f"🤖 Model: `{user_model.get(key, default_model)}`\n"
         f"📂 Cwd: `{user_cwd.get(key, DEFAULT_CWD)}`\n"
         f"⏱ Timeout: `{user_timeout.get(key, TIMEOUT)}s`\n"
         f"🔑 Session: `{user_sessions.get(key, 'none')}`",
@@ -1335,6 +1497,8 @@ def create_bot() -> telebot.TeleBot:
     bot.message_handler(commands=["model"])(cmd_model)
     bot.message_handler(commands=["opus"])(cmd_opus)
     bot.message_handler(commands=["sonnet"])(cmd_sonnet)
+    bot.message_handler(commands=["codex"])(cmd_codex)
+    bot.message_handler(commands=["claude"])(cmd_claude)
     bot.message_handler(commands=["backend"])(cmd_backend)
     bot.message_handler(commands=["timeout"])(cmd_timeout)
     bot.message_handler(commands=["status"])(cmd_status)
