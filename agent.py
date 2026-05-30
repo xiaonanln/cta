@@ -112,7 +112,7 @@ DEFAULT_CWD = os.getcwd()
 PATH_PREFIX = ""
 CLAUDE_BIN = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 CODEX_BIN = shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
-CODEX_MODEL = "gpt-5.5-codex"
+CODEX_MODEL = "gpt-5.5"
 AGENTS_PATH = os.path.join(CTA_HOME, "agents.json")
 MEMORY_DIR = os.path.join(CTA_HOME, "memory")
 CRONS_DIR = os.path.join(CTA_HOME, "crons")
@@ -200,7 +200,7 @@ def init(config: dict[str, object]) -> None:
     # only via the new prefix is actually used by the print backend.
     CLAUDE_BIN = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
     CODEX_BIN = config.get("codex_bin") or shutil.which("codex") or os.path.expanduser("~/.local/bin/codex")
-    CODEX_MODEL = config.get("codex_model", "gpt-5.5-codex")
+    CODEX_MODEL = config.get("codex_model", "gpt-5.5")
     if config.get("default_cwd"):
         DEFAULT_CWD = os.path.expanduser(config["default_cwd"])
     GLOBAL_PREAMBLE = _read_global_preamble()
@@ -629,17 +629,35 @@ def call_claude(prompt: str, cwd: str | None = None, session_id: str | None = No
         sem.release()
 
 
-def _parse_codex_stream(stdout: str) -> tuple[str, str]:
-    """Parse `codex exec --json` JSONL output. Returns (agent text, thread_id).
+def _codex_error_message(evt: dict) -> str:
+    """Pull a human-readable message out of a codex `error`/`turn.failed` event.
+
+    The message is often itself a JSON string carrying the real API error, e.g.
+    {"error":{"message":"The 'x' model is not supported…"}} — unwrap it.
+    """
+    raw = evt.get("message") or (evt.get("error") or {}).get("message") or ""
+    if isinstance(raw, str) and raw.strip().startswith("{"):
+        try:
+            inner = json.loads(raw)
+            return (inner.get("error") or {}).get("message") or inner.get("message") or raw
+        except json.JSONDecodeError:
+            return raw
+    return raw if isinstance(raw, str) else ""
+
+
+def _parse_codex_stream(stdout: str) -> tuple[str, str, str]:
+    """Parse `codex exec --json` JSONL output. Returns (agent text, thread_id, error).
 
     Event shapes used:
       {"type":"thread.started","thread_id":"<uuid>"}
       {"type":"item.completed","item":{"type":"agent_message","text":"…"}}
       {"type":"turn.completed","usage":{"input_tokens":…,"output_tokens":…}}
+      {"type":"error","message":"…"} / {"type":"turn.failed","error":{"message":"…"}}
     """
     thread_id = ""
     messages: list[str] = []
     usage: dict[str, object] = {}
+    error = ""
     for line in stdout.splitlines():
         line = line.strip()
         if not line:
@@ -657,10 +675,12 @@ def _parse_codex_stream(stdout: str) -> tuple[str, str]:
                 messages.append(item["text"])
         elif etype == "turn.completed":
             usage = evt.get("usage") or {}
+        elif etype in ("error", "turn.failed"):
+            error = _codex_error_message(evt) or error
     text = "\n\n".join(messages).strip()
     if text and usage:
         text = _append_usage_footer(text, {"usage": usage})
-    return text, thread_id
+    return text, thread_id, error
 
 
 def call_codex(prompt: str, cwd: str | None = None, session_id: str | None = None, model: str | None = None,
@@ -718,9 +738,12 @@ def call_codex(prompt: str, cwd: str | None = None, session_id: str | None = Non
         finally:
             if key:
                 _current_procs.pop(key, None)
-        text, sid = _parse_codex_stream(stdout)
+        text, sid, error = _parse_codex_stream(stdout)
         if not text:
-            return f"[Error] {stderr.strip()}" if stderr.strip() else "(empty response)", sid
+            # Prefer the structured error from the event stream; codex's stderr is
+            # usually just noise ("Reading prompt from stdin…").
+            detail = error or stderr.strip()
+            return f"[Error] {detail}" if detail else "(empty response)", sid
         return text, sid
     finally:
         sem.release()

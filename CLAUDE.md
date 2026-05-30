@@ -40,7 +40,7 @@ python -m unittest test_agent test_cron test_notify
 ## Key Design Decisions
 
 - **`claude --print --dangerously-skip-permissions`** — Full tool access (file read/write, shell commands).
-- **Codex engine** — A chat can switch to the Codex CLI with `/codex` (back with `/claude`). Runs `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` (full tool access, mirroring the Claude flag). Engine is a separate per-chat axis from `backend_mode`; switching engine resets the session and model override (Claude/Codex use different session-id namespaces and model names). Codex defaults to `gpt-5.5-codex` (override per-chat with `/model`, globally with `codex_model` in config.json; binary via `codex_bin`).
+- **Codex engine** — A chat can switch to the Codex CLI with `/codex` (back with `/claude`). Runs `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` (full tool access, mirroring the Claude flag). Engine is a separate per-chat axis from `backend_mode`; switching engine resets the session and model override (Claude/Codex use different session-id namespaces and model names). Codex defaults to `gpt-5.5` (override per-chat with `/model`, globally with `codex_model` in config.json; binary via `codex_bin`). Note: `gpt-5.5-codex` is rejected on a ChatGPT-account login, so the default is the plain `gpt-5.5`.
 - **Config** — Always `~/.cta/config.json`. No CLI args, no env vars.
 - **Per-chat persistence** — `~/.cta/agents.json` holds session_id, cwd, model, last_active, and chat label per `(uid, chat_id)`. Survives restarts.
 - **Working directory** — Defaults to `os.getcwd()`. Change with `/cd` command.

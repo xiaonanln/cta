@@ -747,10 +747,10 @@ class TestCallCodex(unittest.TestCase):
     @patch("agent.subprocess.Popen")
     def test_model_flag_when_set(self, mock_popen):
         mock_popen.return_value = self._mock_proc()
-        agent.call_codex("hi", model="gpt-5.5-codex")
+        agent.call_codex("hi", model="gpt-5.5")
         args = mock_popen.call_args[0][0]
         idx = args.index("-m")
-        self.assertEqual(args[idx + 1], "gpt-5.5-codex")
+        self.assertEqual(args[idx + 1], "gpt-5.5")
 
     @patch("agent.subprocess.Popen")
     def test_no_model_flag_when_none(self, mock_popen):
@@ -811,6 +811,26 @@ class TestCallCodex(unittest.TestCase):
             returncode=1)
         text, _ = agent.call_codex("hi", session_id="x")
         self.assertIn("no rollout found", text)
+
+    @patch("agent.subprocess.Popen")
+    def test_turn_failed_error_surfaced(self, mock_popen):
+        # A failed turn carries the real error in the event stream, not stderr
+        # (stderr is just "Reading prompt from stdin…"). Unwrap the nested JSON
+        # and surface the human-readable message.
+        api_err = json.dumps({"error": {"message": "The 'x' model is not supported."}})
+        stdout = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "tid"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "error", "message": api_err}),
+            json.dumps({"type": "turn.failed", "error": {"message": api_err}}),
+        ]) + "\n"
+        mock_popen.return_value = self._mock_proc(stdout=stdout,
+                                                  stderr="Reading prompt from stdin...",
+                                                  returncode=1)
+        text, sid = agent.call_codex("hi")
+        self.assertIn("model is not supported", text)
+        self.assertNotIn("Reading prompt from stdin", text)
+        self.assertEqual(sid, "tid")
 
     @patch("agent.subprocess.Popen")
     def test_timeout(self, mock_popen):
