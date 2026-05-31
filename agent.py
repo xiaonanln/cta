@@ -57,7 +57,7 @@ DEFAULT_CONFIG = {
     "allowed_users": [],
     "claude_timeout": 1800,
     "max_concurrent_claude": 1,
-    "model": "claude-sonnet-4-6",
+    "model": "claude-opus-4-8",
     "web_port": 17488,
     "path_prefix": "",
 }
@@ -106,7 +106,7 @@ ALLOWED_USERS: set[int] = set()
 TIMEOUT = 1800
 MAX_CONCURRENT_CLAUDE = 1
 _claude_semaphore = threading.Semaphore(MAX_CONCURRENT_CLAUDE)
-MODEL = "claude-sonnet-4-6"
+MODEL = "claude-opus-4-8"
 WEB_PORT = 17488
 DEFAULT_CWD = os.getcwd()
 PATH_PREFIX = ""
@@ -187,7 +187,7 @@ def init(config: dict[str, object]) -> None:
     TIMEOUT = config["claude_timeout"]
     MAX_CONCURRENT_CLAUDE = max(1, int(config.get("max_concurrent_claude", 1)))
     _claude_semaphore = threading.Semaphore(MAX_CONCURRENT_CLAUDE)
-    MODEL = config.get("model", "claude-sonnet-4-6")
+    MODEL = config.get("model", "claude-opus-4-8")
     WEB_PORT = config.get("web_port", 17488)
     WHISPER_MODEL = config.get("whisper_model", "base")
     PATH_PREFIX = config.get("path_prefix", "")
