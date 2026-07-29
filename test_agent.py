@@ -244,6 +244,7 @@ class TestSessionPersistence(unittest.TestCase):
         agent.user_sessions.clear()
         agent.user_cwd.clear()
         agent.user_model.clear()
+        agent.user_engine.clear()
         agent.last_active.clear()
         agent.chat_labels.clear()
         agent.AGENTS_PATH = self._orig_sessions_path
@@ -287,6 +288,24 @@ class TestSessionPersistence(unittest.TestCase):
         agent.user_model.clear()
         agent.load_sessions()
         self.assertEqual(agent.user_model[(99, 99)], "claude-opus-4-6")
+
+    def test_engine_persisted_and_restored(self):
+        agent.user_sessions[(123, 123)] = "tid-abc"
+        agent.user_engine[(123, 123)] = "codex"
+        agent.save_sessions()
+        agent.user_sessions.clear()
+        agent.user_engine.clear()
+        agent.load_sessions()
+        self.assertEqual(agent.user_engine[(123, 123)], "codex")
+        self.assertEqual(agent.user_sessions[(123, 123)], "tid-abc")
+
+    def test_claude_engine_not_persisted(self):
+        agent.user_sessions[(123, 123)] = "sess"
+        agent.user_engine[(123, 123)] = "claude"
+        agent.save_sessions()
+        with open(self.tmp.name) as f:
+            data = json.load(f)
+        self.assertNotIn("engine", data["123:123"])
 
     def test_backward_compat_string_format(self):
         with open(self.tmp.name, "w") as f:
@@ -666,6 +685,176 @@ class TestCallClaude(unittest.TestCase):
         self.assertEqual(mock_popen.call_count, 1)
 
 
+# ── call_codex ──────────────────────────────────────────────────────────────
+
+class TestCallCodex(unittest.TestCase):
+
+    def _jsonl(self, *, text="hello", thread_id="tid-1", usage=None):
+        lines = [
+            {"type": "thread.started", "thread_id": thread_id},
+            {"type": "turn.started"},
+        ]
+        for t in (text if isinstance(text, list) else [text]):
+            lines.append({"type": "item.completed",
+                          "item": {"id": "item_0", "type": "agent_message", "text": t}})
+        turn: dict = {"type": "turn.completed"}
+        if usage is not None:
+            turn["usage"] = usage
+        lines.append(turn)
+        return "\n".join(json.dumps(l) for l in lines) + "\n"
+
+    def _mock_proc(self, stdout=None, stderr="", returncode=0, **kw):
+        if stdout is None:
+            stdout = self._jsonl(**kw)
+        proc = MagicMock()
+        proc.communicate.return_value = (stdout, stderr)
+        proc.returncode = returncode
+        return proc
+
+    @patch("agent.subprocess.Popen")
+    def test_returns_text_and_thread_id(self, mock_popen):
+        mock_popen.return_value = self._mock_proc(text="hi back", thread_id="abc-123")
+        text, sid = agent.call_codex("hi")
+        self.assertEqual(text, "hi back")
+        self.assertEqual(sid, "abc-123")
+
+    @patch("agent.subprocess.Popen")
+    def test_new_session_command_shape(self, mock_popen):
+        mock_popen.return_value = self._mock_proc()
+        agent.call_codex("hi")
+        args = mock_popen.call_args[0][0]
+        self.assertEqual(args[:2], [agent.CODEX_BIN, "exec"])
+        self.assertNotIn("resume", args)
+        self.assertIn("--json", args)
+
+    @patch("agent.subprocess.Popen")
+    def test_dangerous_flags_present(self, mock_popen):
+        mock_popen.return_value = self._mock_proc()
+        agent.call_codex("hi")
+        args = mock_popen.call_args[0][0]
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", args)
+        self.assertIn("--skip-git-repo-check", args)
+
+    @patch("agent.subprocess.Popen")
+    def test_resume_command_shape(self, mock_popen):
+        mock_popen.return_value = self._mock_proc()
+        agent.call_codex("hi", session_id="tid-xyz")
+        args = mock_popen.call_args[0][0]
+        self.assertIn("resume", args)
+        self.assertIn("tid-xyz", args)
+        self.assertIn("-", args)  # prompt-from-stdin marker
+
+    @patch("agent.subprocess.Popen")
+    def test_model_flag_when_set(self, mock_popen):
+        mock_popen.return_value = self._mock_proc()
+        agent.call_codex("hi", model="gpt-5.5")
+        args = mock_popen.call_args[0][0]
+        idx = args.index("-m")
+        self.assertEqual(args[idx + 1], "gpt-5.5")
+
+    @patch("agent.subprocess.Popen")
+    def test_no_model_flag_when_none(self, mock_popen):
+        mock_popen.return_value = self._mock_proc()
+        agent.call_codex("hi", model=None)
+        self.assertNotIn("-m", mock_popen.call_args[0][0])
+
+    @patch("agent.subprocess.Popen")
+    def test_prompt_fed_on_stdin(self, mock_popen):
+        proc = self._mock_proc()
+        mock_popen.return_value = proc
+        agent.call_codex("my prompt text")
+        # Prompt is fed to the process stdin via communicate(input=...), not as an argv.
+        self.assertEqual(proc.communicate.call_args[1]["input"], "my prompt text")
+
+    @patch("agent.subprocess.Popen")
+    def test_passes_cwd(self, mock_popen):
+        mock_popen.return_value = self._mock_proc()
+        agent.call_codex("hi", cwd="/tmp/test")
+        self.assertEqual(mock_popen.call_args[1]["cwd"], "/tmp/test")
+
+    @patch("agent.subprocess.Popen")
+    def test_sets_cta_env(self, mock_popen):
+        mock_popen.return_value = self._mock_proc()
+        agent.call_codex("hi", uid=7, chat_id=-9)
+        env = mock_popen.call_args[1]["env"]
+        self.assertEqual(env["CTA_UID"], "7")
+        self.assertEqual(env["CTA_CHAT_ID"], "-9")
+
+    @patch("agent.subprocess.Popen")
+    def test_usage_footer_appended(self, mock_popen):
+        mock_popen.return_value = self._mock_proc(
+            text="done", usage={"input_tokens": 100, "output_tokens": 5})
+        text, _ = agent.call_codex("hi")
+        self.assertIn("done", text)
+        self.assertIn("in: 100", text)
+        self.assertIn("out: 5", text)
+
+    @patch("agent.subprocess.Popen")
+    def test_multiple_agent_messages_joined(self, mock_popen):
+        mock_popen.return_value = self._mock_proc(text=["part one", "part two"])
+        text, _ = agent.call_codex("hi")
+        self.assertIn("part one", text)
+        self.assertIn("part two", text)
+
+    @patch("agent.subprocess.Popen")
+    def test_error_on_failure(self, mock_popen):
+        mock_popen.return_value = self._mock_proc(stdout="", stderr="boom", returncode=1)
+        text, sid = agent.call_codex("hi")
+        self.assertIn("Error", text)
+        self.assertIn("boom", text)
+
+    @patch("agent.subprocess.Popen")
+    def test_stale_session_error_surfaced(self, mock_popen):
+        # call_codex itself just reports it; the backend handles the fresh retry.
+        mock_popen.return_value = self._mock_proc(
+            stdout="", stderr="Error: thread/resume failed: no rollout found for thread id x",
+            returncode=1)
+        text, _ = agent.call_codex("hi", session_id="x")
+        self.assertIn("no rollout found", text)
+
+    @patch("agent.subprocess.Popen")
+    def test_turn_failed_error_surfaced(self, mock_popen):
+        # A failed turn carries the real error in the event stream, not stderr
+        # (stderr is just "Reading prompt from stdin…"). Unwrap the nested JSON
+        # and surface the human-readable message.
+        api_err = json.dumps({"error": {"message": "The 'x' model is not supported."}})
+        stdout = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "tid"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "error", "message": api_err}),
+            json.dumps({"type": "turn.failed", "error": {"message": api_err}}),
+        ]) + "\n"
+        mock_popen.return_value = self._mock_proc(stdout=stdout,
+                                                  stderr="Reading prompt from stdin...",
+                                                  returncode=1)
+        text, sid = agent.call_codex("hi")
+        self.assertIn("model is not supported", text)
+        self.assertNotIn("Reading prompt from stdin", text)
+        self.assertEqual(sid, "tid")
+
+    @patch("agent.subprocess.Popen")
+    def test_timeout(self, mock_popen):
+        proc = MagicMock()
+        proc.communicate.side_effect = [subprocess.TimeoutExpired("codex", 600), ("", "")]
+        mock_popen.return_value = proc
+        text, sid = agent.call_codex("hi")
+        self.assertIn("timed out", text)
+        self.assertEqual(sid, "")
+
+    @patch("agent.subprocess.Popen", side_effect=FileNotFoundError)
+    def test_cli_not_found(self, _):
+        text, _sid = agent.call_codex("hi")
+        self.assertIn("not found", text)
+
+    @patch("agent.subprocess.Popen")
+    @patch("agent.tui_log")
+    def test_logs_send_to_codex(self, mock_log, mock_popen):
+        mock_popen.return_value = self._mock_proc()
+        agent.call_codex("hi", uid=1, chat_id=2, model="gpt-5.5-codex")
+        log_lines = [a[0][0] for a in mock_log.call_args_list]
+        self.assertTrue(any("→ codex" in line for line in log_lines))
+
+
 # ── _split_reply ──────────────────────────────────────────────────────────────
 
 class TestSplitReply(unittest.TestCase):
@@ -838,6 +1027,9 @@ class TestBotHandlers(unittest.TestCase):
                 pass
             agent._backends.pop(key, None)
         agent.user_backend_mode.clear()
+        agent.user_engine.clear()
+        agent.user_sessions.clear()
+        agent.user_model.clear()
 
     def test_start_replies(self):
         agent.cmd_start(make_fake_message("/start"))
@@ -848,7 +1040,8 @@ class TestBotHandlers(unittest.TestCase):
         agent.cmd_help(make_fake_message("/help"))
         self.bot.reply_to.assert_called_once()
         reply = self.bot.reply_to.call_args[0][1]
-        for cmd in ["/help", "/start", "/clear", "/cd", "/pwd", "/model", "/status"]:
+        for cmd in ["/help", "/start", "/clear", "/cd", "/pwd", "/model", "/status",
+                    "/codex", "/claude"]:
             self.assertIn(cmd, reply)
 
     def test_help_blocked_unknown_user(self):
@@ -913,6 +1106,58 @@ class TestBotHandlers(unittest.TestCase):
         agent.cmd_model(make_fake_message("/model claude-opus-4-6"))
         fake_backend.stop.assert_called_once()
         self.assertNotIn((123, 123), agent._backends)
+
+    def test_codex_sets_engine(self):
+        agent.cmd_codex(make_fake_message("/codex"))
+        self.assertEqual(agent.user_engine.get((123, 123)), "codex")
+        self.assertIn("Codex", self.bot.reply_to.call_args[0][1])
+
+    def test_codex_resets_session_and_model(self):
+        agent.user_sessions[(123, 123)] = "old-claude-sess"
+        agent.user_model[(123, 123)] = "claude-opus-4-8"
+        agent.cmd_codex(make_fake_message("/codex"))
+        self.assertNotIn((123, 123), agent.user_sessions)
+        self.assertNotIn((123, 123), agent.user_model)
+
+    def test_codex_stops_backend(self):
+        fake_backend = MagicMock()
+        agent._backends[(123, 123)] = fake_backend
+        agent.cmd_codex(make_fake_message("/codex"))
+        fake_backend.stop.assert_called_once()
+
+    def test_claude_reverts_engine(self):
+        agent.user_engine[(123, 123)] = "codex"
+        agent.user_sessions[(123, 123)] = "old-codex-tid"
+        agent.cmd_claude(make_fake_message("/claude"))
+        self.assertNotIn((123, 123), agent.user_engine)
+        self.assertNotIn((123, 123), agent.user_sessions)
+        self.assertIn("Claude", self.bot.reply_to.call_args[0][1])
+
+    def test_opus_reverts_codex_engine(self):
+        agent.user_engine[(123, 123)] = "codex"
+        agent.user_sessions[(123, 123)] = "codex-tid"
+        agent.cmd_opus(make_fake_message("/opus"))
+        self.assertNotIn((123, 123), agent.user_engine)
+        self.assertNotIn((123, 123), agent.user_sessions)
+        # /opus implies the Claude engine and selects an Opus model.
+        self.assertTrue(agent.user_model.get((123, 123), "").startswith("claude-opus-"))
+
+    def test_status_shows_engine(self):
+        agent.user_engine[(123, 123)] = "codex"
+        agent.cmd_status(make_fake_message("/status"))
+        reply = self.bot.reply_to.call_args[0][1]
+        self.assertIn("Engine", reply)
+        self.assertIn("codex", reply)
+
+    def test_get_backend_dispatches_codex(self):
+        import backends
+        agent.user_engine[(123, 123)] = "codex"
+        b = agent._get_backend((123, 123))
+        self.assertIsInstance(b, backends.CodexBackend)
+
+    def test_codex_blocked_unknown_user(self):
+        agent.cmd_codex(make_fake_message("/codex", user_id=999))
+        self.bot.reply_to.assert_not_called()
 
     @patch("backends.pty.claude_code.ClaudeCode")
     def test_pty_backend_passes_cta_env(self, mock_cc_class):
