@@ -64,7 +64,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config["telegram_bot_token"], "")
         self.assertEqual(config["allowed_users"], [])
         self.assertEqual(config["claude_timeout"], 1800)
-        self.assertEqual(config["model"], "claude-opus-5")
+        self.assertEqual(config["model"], "claude-opus-5-6")
 
     def test_load_from_file(self):
         cfg = {"telegram_bot_token": "abc:123", "allowed_users": [111]}
@@ -1370,6 +1370,14 @@ class TestBotHandlers(unittest.TestCase):
     def test_model_switches(self):
         agent.cmd_model(make_fake_message("/model claude-sonnet-4-6"))
         self.assertEqual(agent.user_model[(123, 123)], "claude-sonnet-4-6")
+
+    def test_opus_command_sets_latest_opus(self):
+        agent.cmd_opus(make_fake_message("/opus"))
+        self.assertEqual(agent.user_model[(123, 123)], "claude-opus-5-6")
+
+    def test_sonnet_command_sets_latest_sonnet(self):
+        agent.cmd_sonnet(make_fake_message("/sonnet"))
+        self.assertEqual(agent.user_model[(123, 123)], "claude-sonnet-5-6")
 
     def test_model_preserves_session(self):
         agent.user_sessions[(123, 123)] = "old-session"

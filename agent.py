@@ -57,7 +57,7 @@ DEFAULT_CONFIG = {
     "allowed_users": [],
     "claude_timeout": 1800,
     "max_concurrent_claude": 1,
-    "model": "claude-opus-5",
+    "model": "claude-opus-5-6",
     "web_port": 17488,
     "path_prefix": "",
 }
@@ -106,7 +106,7 @@ ALLOWED_USERS: set[int] = set()
 TIMEOUT = 1800
 MAX_CONCURRENT_CLAUDE = 1
 _claude_semaphore = threading.Semaphore(MAX_CONCURRENT_CLAUDE)
-MODEL = "claude-opus-5"
+MODEL = "claude-opus-5-6"
 WEB_PORT = 17488
 DEFAULT_CWD = os.getcwd()
 PATH_PREFIX = ""
@@ -187,7 +187,7 @@ def init(config: dict[str, object]) -> None:
     TIMEOUT = config["claude_timeout"]
     MAX_CONCURRENT_CLAUDE = max(1, int(config.get("max_concurrent_claude", 1)))
     _claude_semaphore = threading.Semaphore(MAX_CONCURRENT_CLAUDE)
-    MODEL = config.get("model", "claude-opus-5")
+    MODEL = config.get("model", "claude-opus-5-6")
     WEB_PORT = config.get("web_port", 17488)
     WHISPER_MODEL = config.get("whisper_model", "base")
     PATH_PREFIX = config.get("path_prefix", "")
@@ -1164,7 +1164,7 @@ def cmd_opus(message: object) -> None:
         print(f"[CMD_OPUS] denied", flush=True)
         return
     uid = message.from_user.id
-    name = "claude-opus-5"
+    name = "claude-opus-5-6"
     key = (uid, message.chat.id)
     user_model[key] = name
     _stop_backend(key)
@@ -1182,7 +1182,7 @@ def cmd_sonnet(message: object) -> None:
         print(f"[CMD_SONNET] denied", flush=True)
         return
     uid = message.from_user.id
-    name = "claude-sonnet-4-6"
+    name = "claude-sonnet-5-6"
     key = (uid, message.chat.id)
     user_model[key] = name
     _stop_backend(key)
