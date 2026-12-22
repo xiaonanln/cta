@@ -46,7 +46,7 @@ Edit `~/.cta/config.json`:
 {
   "telegram_bot_token": "your-token-from-botfather",
   "allowed_users": [123456789],
-  "model": "claude-sonnet-4-6"
+  "model": "claude-opus-5-6"
 }
 ```
 
@@ -66,7 +66,7 @@ Open the web dashboard at `http://localhost:17488/`.
 | `telegram_bot_token` | — | From [@BotFather](https://t.me/BotFather) |
 | `allowed_users` | `[]` (all) | Telegram user IDs to whitelist |
 | `claude_timeout` | `600` | Max seconds per Claude call |
-| `model` | `claude-sonnet-4-6` | Claude model |
+| `model` | `claude-opus-5-6` | Claude model |
 | `web_port` | `17488` | Web dashboard port |
 
 Sessions and working directories persist in `~/.cta/sessions.json` and survive restarts. Each chat has a memory file at `~/.cta/memory/<uid>:<chat_id>.md` — Claude reads and updates it automatically.

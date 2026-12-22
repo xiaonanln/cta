@@ -423,8 +423,10 @@ _WEB_HTML = """<!DOCTYPE html>
       <div class="cfg-row">
         <label>Default model</label>
         <select id="cfg-model">
+          <option value="claude-opus-5-6">claude-opus-5-6</option>
           <option value="claude-opus-5">claude-opus-5</option>
           <option value="claude-opus-4-6">claude-opus-4-6</option>
+          <option value="claude-sonnet-5-6">claude-sonnet-5-6</option>
           <option value="claude-sonnet-4-6">claude-sonnet-4-6</option>
           <option value="claude-haiku-4-5-20251001">claude-haiku-4-5-20251001</option>
         </select>
